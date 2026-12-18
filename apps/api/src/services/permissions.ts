@@ -7,7 +7,8 @@ export async function teacherHasClass(user: AuthUser, classId: string, yearId?: 
   const result = await pool.query(
     `SELECT 1
        FROM teacher_class_assignments tca
-       JOIN teachers t ON t.id = tca.teacher_id
+       JOIN teachers t ON t.id = tca.teacher_id AND t.employment_status='active'
+       JOIN classes c ON c.id=tca.class_id AND c.is_active=TRUE
       WHERE t.user_id = $1 AND tca.class_id = $2
         AND ($3::uuid IS NULL OR tca.academic_year_id = $3)
       LIMIT 1`,

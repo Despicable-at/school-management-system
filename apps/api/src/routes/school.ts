@@ -5,9 +5,14 @@ import { pool, audit } from '../db.js';
 import { authenticate, allowRoles } from '../middleware/auth.js';
 import { getTeacherId, teacherHasClass } from '../services/permissions.js';
 import type { AuthRequest } from '../types.js';
+import { syncAcademicCalendar } from '../services/academic-calendar.js';
 
 export const schoolRouter = Router();
 schoolRouter.use(authenticate);
+schoolRouter.use(async (_req, _res, next) => {
+  try { await syncAcademicCalendar(); next(); }
+  catch (error) { next(error); }
+});
 
 const adminRoles = ['super_admin', 'admin', 'headteacher'] as const;
 const scoreRoles = ['super_admin', 'admin', 'headteacher', 'teacher', 'exams_officer'] as const;
@@ -68,53 +73,143 @@ schoolRouter.get('/admin/overview', allowRoles(...adminRoles), async (_req, res,
 schoolRouter.get('/admin/academic-setup', allowRoles(...adminRoles), async (_req, res, next) => {
   try {
     const [years, levels, classes] = await Promise.all([
-      pool.query(`SELECT ay.*, COALESCE(json_agg(json_build_object('id',t.id,'name',t.name,'termNumber',t.term_number,'status',t.status,'startDate',t.start_date,'endDate',t.end_date) ORDER BY t.term_number) FILTER (WHERE t.id IS NOT NULL),'[]') AS terms
+      pool.query(`SELECT ay.*, COALESCE(json_agg(json_build_object(
+                       'id',t.id,'name',t.name,'termNumber',t.term_number,'status',t.status,'isCurrent',t.is_current,
+                       'startDate',t.start_date,'endDate',t.end_date,'vacationDate',t.vacation_date,'reopeningDate',t.reopening_date
+                     ) ORDER BY t.term_number) FILTER (WHERE t.id IS NOT NULL),'[]') AS terms
                    FROM academic_years ay LEFT JOIN academic_terms t ON t.academic_year_id=ay.id
-                  GROUP BY ay.id ORDER BY ay.created_at DESC`),
+                  GROUP BY ay.id ORDER BY ay.start_date DESC NULLS LAST,ay.created_at DESC`),
       pool.query('SELECT id,code,name,sort_order FROM school_levels ORDER BY sort_order'),
-      pool.query(`SELECT c.id,c.name,c.stream,c.level_id,sl.name AS level_name,COUNT(e.id)::int AS student_count
+      pool.query(`SELECT c.id,c.name,c.stream,c.level_id,c.progression_order,c.is_active,sl.code AS level_code,sl.name AS level_name,COUNT(DISTINCT s.id)::int AS student_count
                     FROM classes c JOIN school_levels sl ON sl.id=c.level_id
                     LEFT JOIN student_class_enrolments e ON e.class_id=c.id AND e.enrolment_status='active'
-                   WHERE c.is_active=TRUE GROUP BY c.id,sl.name,sl.sort_order ORDER BY sl.sort_order,c.name`),
+                      AND e.academic_year_id=(SELECT id FROM academic_years WHERE is_current=TRUE LIMIT 1)
+                    LEFT JOIN students s ON s.id=e.student_id AND s.status='active'
+                   WHERE c.is_active=TRUE GROUP BY c.id,sl.id ORDER BY sl.sort_order,c.name`),
     ]);
     res.json({ academicYears: years.rows, levels: levels.rows, classes: classes.rows });
   } catch (error) { next(error); }
 });
 
 schoolRouter.post('/admin/academic-years', allowRoles(...adminRoles), async (req: AuthRequest, res, next) => {
-  const schema = z.object({ name: z.string().min(4).max(30), startDate: z.string().date().optional(), endDate: z.string().date().optional(), isCurrent: z.boolean().default(false) });
+  const schema = z.object({
+    name: z.string().min(4).max(30),
+    startDate: z.string().date(),
+    endDate: z.string().date(),
+  }).refine(v => v.startDate <= v.endDate, { message: 'Academic year end date must be on or after its start date.' });
   try {
     const input = schema.parse(req.body);
+    const overlap = await pool.query(
+      `SELECT name FROM academic_years WHERE start_date IS NOT NULL AND end_date IS NOT NULL
+        AND start_date <= $2::date AND end_date >= $1::date LIMIT 1`,
+      [input.startDate,input.endDate],
+    );
+    if (overlap.rowCount) return res.status(409).json({error:`The selected dates overlap academic year ${overlap.rows[0].name}. Academic years must have separate date ranges.`});
+    const result = await pool.query(
+      `INSERT INTO academic_years(name,start_date,end_date,is_current,status)
+       VALUES($1,$2,$3,$4,$5) RETURNING *`,
+      [input.name, input.startDate, input.endDate, false, 'setup'],
+    );
+    await syncAcademicCalendar(true);
+    await audit(req.user!.id, 'academic_year.created', 'academic_year', result.rows[0].id, { name: input.name }, req.ip);
+    res.status(201).json({ academicYear: result.rows[0] });
+  } catch (error) { next(error); }
+});
+
+schoolRouter.patch('/admin/academic-years/:yearId', allowRoles(...adminRoles), async (req: AuthRequest, res, next) => {
+  const schema = z.object({
+    name: z.string().min(4).max(30),
+    startDate: z.string().date(),
+    endDate: z.string().date(),
+  }).refine(v => v.startDate <= v.endDate, { message: 'Academic year end date must be on or after its start date.' });
+  try {
+    const input = schema.parse(req.body);
+    const id = routeParam(req.params.yearId, 'yearId');
+    const overlap = await pool.query(
+      `SELECT name FROM academic_years WHERE id<>$1 AND start_date IS NOT NULL AND end_date IS NOT NULL
+        AND start_date <= $3::date AND end_date >= $2::date LIMIT 1`,
+      [id,input.startDate,input.endDate],
+    );
+    if (overlap.rowCount) return res.status(409).json({error:`The selected dates overlap academic year ${overlap.rows[0].name}. Academic years must have separate date ranges.`});
+    const result = await pool.query(
+      `UPDATE academic_years SET name=$2,start_date=$3,end_date=$4
+        WHERE id=$1 RETURNING *`,
+      [id, input.name, input.startDate, input.endDate],
+    );
+    if (!result.rowCount) return res.status(404).json({ error: 'Academic year not found.' });
+    await syncAcademicCalendar(true);
+    await audit(req.user!.id, 'academic_year.updated', 'academic_year', id, { name: input.name }, req.ip);
+    res.json({ academicYear: result.rows[0] });
+  } catch (error) { next(error); }
+});
+
+schoolRouter.delete('/admin/academic-years/:yearId', allowRoles(...adminRoles), async (req: AuthRequest, res, next) => {
+  const schema = z.object({ confirmName: z.string().min(1) });
+  try {
+    const { confirmName } = schema.parse(req.body);
+    const id = routeParam(req.params.yearId, 'yearId');
+    const year = await pool.query('SELECT id,name FROM academic_years WHERE id=$1', [id]);
+    if (!year.rowCount) return res.status(404).json({ error: 'Academic year not found.' });
+    if (confirmName !== year.rows[0].name) return res.status(400).json({ error: 'The confirmation name does not match.' });
+    const dependencies = await pool.query(
+      `SELECT
+         (SELECT COUNT(*)::int FROM student_class_enrolments WHERE academic_year_id=$1) AS enrolments,
+         (SELECT COUNT(*)::int FROM teacher_class_assignments WHERE academic_year_id=$1) AS teacher_assignments,
+         (SELECT COUNT(*)::int FROM class_subject_assignments WHERE academic_year_id=$1) AS subject_assignments,
+         (SELECT COUNT(*)::int FROM academic_terms t JOIN report_cards rc ON rc.term_id=t.id WHERE t.academic_year_id=$1) AS reports,
+         (SELECT COUNT(*)::int FROM student_promotion_runs WHERE previous_academic_year_id=$1 OR next_academic_year_id=$1) AS promotion_runs,
+         (SELECT COUNT(*)::int FROM promotion_batches WHERE from_academic_year_id=$1 OR to_academic_year_id=$1) AS promotion_batches,
+         (SELECT COUNT(*)::int FROM assessments a JOIN academic_terms t ON t.id=a.term_id WHERE t.academic_year_id=$1) AS assessments,
+         (SELECT COUNT(*)::int FROM exam_scores x JOIN academic_terms t ON t.id=x.term_id WHERE t.academic_year_id=$1) AS exam_scores,
+         (SELECT COUNT(*)::int FROM student_attendance sa JOIN academic_terms t ON t.id=sa.term_id WHERE t.academic_year_id=$1) AS attendance_records,
+         (SELECT COUNT(*)::int FROM examination_papers ep JOIN academic_terms t ON t.id=ep.term_id WHERE t.academic_year_id=$1) AS examination_papers`,
+      [id],
+    );
+    const dep = dependencies.rows[0];
+    const used = Number(dep.enrolments)+Number(dep.teacher_assignments)+Number(dep.subject_assignments)+Number(dep.reports)+Number(dep.promotion_runs)+Number(dep.promotion_batches)+Number(dep.assessments)+Number(dep.exam_scores)+Number(dep.attendance_records)+Number(dep.examination_papers);
+    if (used > 0) return res.status(409).json({ error: `This academic year has linked records (enrolments: ${dep.enrolments}, teacher assignments: ${dep.teacher_assignments}, subject assignments: ${dep.subject_assignments}, reports: ${dep.reports}, promotion runs: ${dep.promotion_runs}, promotion batches: ${dep.promotion_batches}, assessments: ${dep.assessments}, examination scores: ${dep.exam_scores}, attendance: ${dep.attendance_records}, examination papers: ${dep.examination_papers}). Academic years with linked records must be retained for school history.` });
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
-      if (input.isCurrent) await client.query('UPDATE academic_years SET is_current=FALSE WHERE is_current=TRUE');
-      const result = await client.query(
-        `INSERT INTO academic_years(name,start_date,end_date,is_current,status) VALUES($1,$2,$3,$4,$5) RETURNING *`,
-        [input.name, input.startDate ?? null, input.endDate ?? null, input.isCurrent, input.isCurrent ? 'active' : 'setup'],
-      );
+      await client.query('DELETE FROM academic_terms WHERE academic_year_id=$1', [id]);
+      await client.query('DELETE FROM academic_years WHERE id=$1', [id]);
       await client.query('COMMIT');
-      await audit(req.user!.id, 'academic_year.created', 'academic_year', result.rows[0].id, { name: input.name }, req.ip);
-      res.status(201).json({ academicYear: result.rows[0] });
-    } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
+    } catch (error) { await client.query('ROLLBACK'); throw error; }
+    finally { client.release(); }
+    await audit(req.user!.id, 'academic_year.deleted', 'academic_year', id, { name: year.rows[0].name }, req.ip);
+    res.json({ deleted: true });
   } catch (error) { next(error); }
 });
 
 schoolRouter.post('/admin/academic-years/:yearId/terms', allowRoles(...adminRoles), async (req: AuthRequest, res, next) => {
-  const schema = z.object({ termNumber: z.number().int().min(1).max(3), name: z.string().min(2).max(30), startDate: z.string().date().optional(), endDate: z.string().date().optional(), vacationDate: z.string().date().optional(), reopeningDate: z.string().date().optional(), status: z.enum(['setup','open']).default('setup') });
+  const schema = z.object({ termNumber: z.number().int().min(1).max(3), name: z.string().min(2).max(30), startDate: z.string().date(), endDate: z.string().date(), vacationDate: z.string().date().optional(), reopeningDate: z.string().date().optional(), status: z.enum(['setup','open']).default('setup') }).refine(v => v.startDate <= v.endDate, { message: 'Term end date must be on or after its start date.' });
   try {
     const input = schema.parse(req.body);
+    const yearId=routeParam(req.params.yearId,'yearId');
+    const yearExists=await pool.query('SELECT id,start_date,end_date FROM academic_years WHERE id=$1',[yearId]);
+    if(!yearExists.rowCount)return res.status(404).json({error:'Academic year not found.'});
+    if(yearExists.rows[0].start_date && input.startDate < String(yearExists.rows[0].start_date).slice(0,10)) return res.status(400).json({error:'The term must start on or after the academic year start date.'});
+    if(yearExists.rows[0].end_date && input.endDate > String(yearExists.rows[0].end_date).slice(0,10)) return res.status(400).json({error:'The term must end on or before the academic year end date.'});
+    const duplicate=await pool.query('SELECT 1 FROM academic_terms WHERE academic_year_id=$1 AND term_number=$2 LIMIT 1',[yearId,input.termNumber]);
+    if(duplicate.rowCount)return res.status(409).json({error:'This academic year already has a term with that term number. Edit the existing term instead.'});
+    const overlap=await pool.query(`SELECT name FROM academic_terms WHERE academic_year_id=$1 AND start_date <= $3::date AND end_date >= $2::date LIMIT 1`,[yearId,input.startDate,input.endDate]);
+    if(overlap.rowCount)return res.status(409).json({error:`These dates overlap ${overlap.rows[0].name}. Academic terms in one year must not overlap.`});
     if(input.status==='open'){
-      const year=await pool.query('SELECT is_current FROM academic_years WHERE id=$1',[routeParam(req.params.yearId, 'yearId')]);
+      await syncAcademicCalendar(true);
+      if(!input.startDate||!input.endDate)return res.status(400).json({error:'Set the term start and end dates before opening it.'});
+      const dateWindow=await pool.query('SELECT CURRENT_DATE BETWEEN $1::date AND $2::date AS current',[input.startDate,input.endDate]);
+      if(!dateWindow.rows[0].current)return res.status(409).json({error:'The term can only be opened during its configured date range.'});
+      const year=await pool.query('SELECT is_current FROM academic_years WHERE id=$1',[yearId]);
       if(!year.rowCount)return res.status(404).json({error:'Academic year not found.'});
-      if(!year.rows[0].is_current)return res.status(409).json({error:'Only a term in the current academic year can be opened.'});
-      await pool.query(`UPDATE academic_terms SET status='closing' WHERE academic_year_id=$1 AND status='open'`,[routeParam(req.params.yearId, 'yearId')]);
+      if(!year.rows[0].is_current)return res.status(409).json({error:'Only a term in the date-current academic year can be opened.'});
+      await pool.query(`UPDATE academic_terms SET status='closing' WHERE academic_year_id=$1 AND status='open'`,[yearId]);
     }
     const result = await pool.query(
       `INSERT INTO academic_terms(academic_year_id,term_number,name,start_date,end_date,vacation_date,reopening_date,status)
        VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
-      [routeParam(req.params.yearId, 'yearId'), input.termNumber, input.name, input.startDate ?? null, input.endDate ?? null, input.vacationDate ?? null, input.reopeningDate ?? null, input.status],
+      [yearId, input.termNumber, input.name, input.startDate, input.endDate, input.vacationDate ?? null, input.reopeningDate ?? null, input.status],
     );
+    await syncAcademicCalendar(true);
     await audit(req.user!.id, 'academic_term.created', 'academic_term', result.rows[0].id, { name: input.name }, req.ip);
     res.status(201).json({ term: result.rows[0] });
   } catch (error) { next(error); }
@@ -126,7 +221,7 @@ schoolRouter.get('/teacher/current-term', allowRoles('teacher','super_admin','ad
     const result=await pool.query(
       `SELECT t.id,t.name,t.term_number,t.academic_year_id,ay.name AS academic_year
          FROM academic_terms t JOIN academic_years ay ON ay.id=t.academic_year_id
-        WHERE ay.is_current=TRUE AND t.status='open' ORDER BY t.term_number LIMIT 1`,
+        WHERE ay.is_current=TRUE AND t.is_current=TRUE AND t.status='open' ORDER BY t.term_number LIMIT 1`,
     );
     res.json({term:result.rows[0]??null});
   }catch(error){next(error);}
@@ -147,10 +242,11 @@ schoolRouter.patch('/admin/terms/:termId/status', allowRoles(...adminRoles), asy
   try{
     const input=schema.parse(req.body);
     if(input.status==='open'){
-      const term=await pool.query('SELECT academic_year_id FROM academic_terms WHERE id=$1',[routeParam(req.params.termId, 'termId')]);
+      await syncAcademicCalendar(true);
+      const term=await pool.query('SELECT academic_year_id,is_current,start_date,end_date FROM academic_terms WHERE id=$1',[routeParam(req.params.termId, 'termId')]);
       if(!term.rowCount)return res.status(404).json({error:'Academic term not found.'});
       const active=await pool.query('SELECT is_current FROM academic_years WHERE id=$1',[term.rows[0].academic_year_id]);
-      if(!active.rows[0]?.is_current)return res.status(409).json({error:'Only a term in the current academic year can be opened.'});
+      if(!active.rows[0]?.is_current || !term.rows[0].is_current)return res.status(409).json({error:'Only the date-current term can be opened for teacher entries.'});
       await pool.query(`UPDATE academic_terms SET status='closing' WHERE academic_year_id=$1 AND status='open'`,[term.rows[0].academic_year_id]);
     }
     const result=await pool.query('UPDATE academic_terms SET status=$2 WHERE id=$1 RETURNING id,name,status',[routeParam(req.params.termId, 'termId'),input.status]);
@@ -160,14 +256,152 @@ schoolRouter.patch('/admin/terms/:termId/status', allowRoles(...adminRoles), asy
   }catch(error){next(error);}
 });
 
+
+schoolRouter.patch('/admin/terms/:termId', allowRoles(...adminRoles), async (req: AuthRequest, res, next) => {
+  const schema = z.object({
+    name: z.string().min(2).max(30),
+    termNumber: z.number().int().min(1).max(3),
+    startDate: z.string().date(),
+    endDate: z.string().date(),
+    vacationDate: z.string().date().nullable(),
+    reopeningDate: z.string().date().nullable(),
+    status: z.enum(['setup','open','closing','closed']),
+  }).refine(v => v.startDate <= v.endDate, { message: 'Term end date must be on or after its start date.' });
+  try {
+    const input = schema.parse(req.body);
+    const id = routeParam(req.params.termId, 'termId');
+    const old = await pool.query(
+      `SELECT t.academic_year_id,ay.start_date AS year_start_date,ay.end_date AS year_end_date
+         FROM academic_terms t JOIN academic_years ay ON ay.id=t.academic_year_id WHERE t.id=$1`, [id]);
+    if (!old.rowCount) return res.status(404).json({ error: 'Academic term not found.' });
+    if(old.rows[0].year_start_date && input.startDate < String(old.rows[0].year_start_date).slice(0,10)) return res.status(400).json({error:'The term must start on or after the academic year start date.'});
+    if(old.rows[0].year_end_date && input.endDate > String(old.rows[0].year_end_date).slice(0,10)) return res.status(400).json({error:'The term must end on or before the academic year end date.'});
+    const duplicate=await pool.query('SELECT 1 FROM academic_terms WHERE academic_year_id=$1 AND term_number=$2 AND id<>$3 LIMIT 1',[old.rows[0].academic_year_id,input.termNumber,id]);
+    if(duplicate.rowCount)return res.status(409).json({error:'This academic year already has another term with that term number.'});
+    const overlap=await pool.query(`SELECT name FROM academic_terms WHERE academic_year_id=$1 AND id<>$4 AND start_date <= $3::date AND end_date >= $2::date LIMIT 1`,[old.rows[0].academic_year_id,input.startDate,input.endDate,id]);
+    if(overlap.rowCount)return res.status(409).json({error:`These dates overlap ${overlap.rows[0].name}. Academic terms in one year must not overlap.`});
+    if (input.status === 'open') {
+      await syncAcademicCalendar(true);
+      if (!input.startDate || !input.endDate) return res.status(400).json({ error: 'Set the term start and end dates before opening it.' });
+      const year = await pool.query('SELECT is_current FROM academic_years WHERE id=$1', [old.rows[0].academic_year_id]);
+      if (!year.rows[0]?.is_current) return res.status(409).json({ error: 'Only a term in the date-current academic year can be opened.' });
+      if (input.startDate && input.endDate) {
+        const dateWindow = await pool.query('SELECT CURRENT_DATE BETWEEN $1::date AND $2::date AS current', [input.startDate,input.endDate]);
+        if (!dateWindow.rows[0].current) return res.status(409).json({ error: 'This term cannot be opened because today is outside its configured date range.' });
+      }
+      await pool.query(`UPDATE academic_terms SET status='closing' WHERE academic_year_id=$1 AND status='open' AND id<>$2`, [old.rows[0].academic_year_id,id]);
+    }
+    const result = await pool.query(
+      `UPDATE academic_terms SET name=$2,term_number=$3,start_date=$4,end_date=$5,vacation_date=$6,reopening_date=$7,status=$8
+        WHERE id=$1 RETURNING *`,
+      [id,input.name,input.termNumber,input.startDate,input.endDate,input.vacationDate,input.reopeningDate,input.status],
+    );
+    await syncAcademicCalendar(true);
+    await audit(req.user!.id, 'academic_term.updated', 'academic_term', id, { status: input.status }, req.ip);
+    res.json({ term: result.rows[0] });
+  } catch (error) { next(error); }
+});
+
+schoolRouter.delete('/admin/terms/:termId', allowRoles(...adminRoles), async (req: AuthRequest, res, next) => {
+  const schema = z.object({ confirmName: z.string().min(1) });
+  try {
+    const { confirmName } = schema.parse(req.body);
+    const id = routeParam(req.params.termId, 'termId');
+    const term = await pool.query('SELECT id,name,status FROM academic_terms WHERE id=$1', [id]);
+    if (!term.rowCount) return res.status(404).json({ error: 'Academic term not found.' });
+    if (confirmName !== term.rows[0].name) return res.status(400).json({ error: 'The confirmation name does not match.' });
+    const dependencies = await pool.query(
+      `SELECT
+         (SELECT COUNT(*)::int FROM report_cards WHERE term_id=$1) AS reports,
+         (SELECT COUNT(*)::int FROM assessments WHERE term_id=$1) AS assessments,
+         (SELECT COUNT(*)::int FROM exam_scores WHERE term_id=$1) AS examinations,
+         (SELECT COUNT(*)::int FROM promotion_batches WHERE source_term_id=$1) AS promotion_batches,
+         (SELECT COUNT(*)::int FROM student_attendance WHERE term_id=$1) AS attendance_records,
+         (SELECT COUNT(*)::int FROM examination_papers WHERE term_id=$1) AS examination_papers`,
+      [id],
+    );
+    const dep = dependencies.rows[0];
+    if (Number(dep.reports)+Number(dep.assessments)+Number(dep.examinations)+Number(dep.promotion_batches)+Number(dep.attendance_records)+Number(dep.examination_papers) > 0) {
+      return res.status(409).json({ error: `This term contains linked academic records (reports: ${dep.reports}, assessments: ${dep.assessments}, examination scores: ${dep.examinations}, promotion batches: ${dep.promotion_batches}, attendance: ${dep.attendance_records}, examination papers: ${dep.examination_papers}). Close the term instead of deleting it.` });
+    }
+    await pool.query('DELETE FROM academic_terms WHERE id=$1', [id]);
+    await audit(req.user!.id, 'academic_term.deleted', 'academic_term', id, { name: term.rows[0].name }, req.ip);
+    res.json({ deleted: true });
+  } catch (error) { next(error); }
+});
+
+schoolRouter.get('/admin/classes', allowRoles(...adminRoles), async (_req,res,next) => {
+  try {
+    const result = await pool.query(
+      `SELECT c.id,c.name,c.stream,c.capacity,c.is_active,c.progression_order,c.level_id,
+              sl.code AS level_code,sl.name AS level_name,
+              COUNT(DISTINCT s.id) FILTER (WHERE s.status='active' AND e.enrolment_status='active')::int AS student_count,
+              (SELECT next.name FROM classes next
+                WHERE next.is_active=TRUE AND next.progression_order>c.progression_order
+                ORDER BY CASE WHEN next.stream IS NOT DISTINCT FROM c.stream THEN 0 ELSE 1 END,next.progression_order,next.name LIMIT 1) AS next_class_name
+         FROM classes c JOIN school_levels sl ON sl.id=c.level_id
+         LEFT JOIN student_class_enrolments e ON e.class_id=c.id AND e.enrolment_status='active'
+           AND e.academic_year_id=(SELECT id FROM academic_years WHERE is_current=TRUE LIMIT 1)
+         LEFT JOIN students s ON s.id=e.student_id
+        GROUP BY c.id,sl.id ORDER BY c.progression_order,c.name`,
+    );
+    res.json({classes:result.rows});
+  } catch(error) { next(error); }
+});
+
+schoolRouter.patch('/admin/classes/:classId', allowRoles(...adminRoles), async (req:AuthRequest,res,next) => {
+  const schema=z.object({name:z.string().min(1).max(60),stream:z.string().max(30).nullable(),capacity:z.number().int().positive().nullable(),progressionOrder:z.number().int().min(1).max(9999),isActive:z.boolean()});
+  try {
+    const input=schema.parse(req.body); const id=routeParam(req.params.classId,'classId');
+    const result=await pool.query(
+      `UPDATE classes SET name=$2,stream=$3,capacity=$4,progression_order=$5,is_active=$6 WHERE id=$1 RETURNING *`,
+      [id,input.name,input.stream,input.capacity,input.progressionOrder,input.isActive],
+    );
+    if(!result.rowCount)return res.status(404).json({error:'Class not found.'});
+    await audit(req.user!.id,'class.updated','class',id,{name:input.name,isActive:input.isActive},req.ip);
+    res.json({class:result.rows[0]});
+  } catch(error){next(error);}
+});
+
+schoolRouter.delete('/admin/classes/:classId', allowRoles(...adminRoles), async (req:AuthRequest,res,next)=>{
+  const schema=z.object({confirmName:z.string().min(1)});
+  try{
+    const {confirmName}=schema.parse(req.body);const id=routeParam(req.params.classId,'classId');
+    const klass=await pool.query('SELECT id,name FROM classes WHERE id=$1',[id]);
+    if(!klass.rowCount)return res.status(404).json({error:'Class not found.'});
+    if(confirmName!==klass.rows[0].name)return res.status(400).json({error:'The confirmation name does not match.'});
+    const dependencies=await pool.query(
+      `SELECT
+        (SELECT COUNT(*)::int FROM student_class_enrolments WHERE class_id=$1) AS enrolments,
+        (SELECT COUNT(*)::int FROM teacher_class_assignments WHERE class_id=$1) AS teacher_assignments,
+        (SELECT COUNT(*)::int FROM class_subject_assignments WHERE class_id=$1) AS subject_assignments,
+        (SELECT COUNT(*)::int FROM report_cards WHERE class_id=$1) AS reports,
+        (SELECT COUNT(*)::int FROM assessments WHERE class_id=$1) AS assessments,
+        (SELECT COUNT(*)::int FROM exam_scores WHERE class_id=$1) AS exam_scores,
+        (SELECT COUNT(*)::int FROM promotion_batch_items WHERE destination_class_id=$1) AS promotion_destinations,
+        (SELECT COUNT(*)::int FROM student_class_enrolments WHERE promoted_to_class_id=$1) AS enrolment_promotion_destinations,
+        (SELECT COUNT(*)::int FROM report_cards WHERE promoted_to_class_id=$1) AS report_promotion_destinations,
+        (SELECT COUNT(*)::int FROM student_attendance WHERE class_id=$1) AS attendance_records,
+        (SELECT COUNT(*)::int FROM examination_papers WHERE class_id=$1) AS examination_papers`,[id]);
+    type ClassDependencies = { enrolments: number; teacher_assignments: number; subject_assignments: number; reports: number; assessments: number; exam_scores: number; promotion_destinations: number; enrolment_promotion_destinations: number; report_promotion_destinations: number; attendance_records: number; examination_papers: number };
+    const d = dependencies.rows[0] as ClassDependencies;
+    const linked = Object.values(d).reduce<number>((total, value) => total + Number(value ?? 0), 0);
+    if(linked>0)return res.status(409).json({error:`This class has linked records (enrolments: ${d.enrolments}, teacher assignments: ${d.teacher_assignments}, subject assignments: ${d.subject_assignments}, reports: ${d.reports}, assessments: ${d.assessments}, exam scores: ${d.exam_scores}, attendance: ${d.attendance_records}, examination papers: ${d.examination_papers}, promotion destinations: ${Number(d.promotion_destinations)+Number(d.enrolment_promotion_destinations)+Number(d.report_promotion_destinations)}). Deactivate it instead of deleting it.`});
+    await pool.query('DELETE FROM classes WHERE id=$1',[id]);
+    await audit(req.user!.id,'class.deleted','class',id,{name:klass.rows[0].name},req.ip);
+    res.json({deleted:true});
+  }catch(error){next(error);}
+});
+
 schoolRouter.get('/classes', async (_req, res, next) => {
   try {
     const result = await pool.query(
       `SELECT c.id,c.name,c.stream,c.capacity,sl.name AS level,sl.code AS level_code,
-              COUNT(e.id)::int AS student_count
+              COUNT(DISTINCT s.id)::int AS student_count
          FROM classes c JOIN school_levels sl ON sl.id=c.level_id
          LEFT JOIN student_class_enrolments e ON e.class_id=c.id AND e.enrolment_status='active'
           AND e.academic_year_id=(SELECT id FROM academic_years WHERE is_current=TRUE LIMIT 1)
+         LEFT JOIN students s ON s.id=e.student_id AND s.status='active'
         WHERE c.is_active=TRUE GROUP BY c.id,sl.name,sl.code,sl.sort_order ORDER BY sl.sort_order,c.name`,
     );
     res.json({ classes: result.rows });
@@ -175,13 +409,17 @@ schoolRouter.get('/classes', async (_req, res, next) => {
 });
 
 schoolRouter.post('/classes', allowRoles(...adminRoles), async (req: AuthRequest, res, next) => {
-  const schema = z.object({ levelCode: z.enum(['CRECHE','NURSERY','PRIMARY','JHS']), name: z.string().min(1).max(60), stream: z.string().max(30).optional(), capacity: z.number().int().positive().optional() });
+  const schema = z.object({ levelCode: z.enum(['CRECHE','NURSERY','PRIMARY','JHS']), name: z.string().min(1).max(60), stream: z.string().max(30).optional(), capacity: z.number().int().positive().optional(), progressionOrder: z.number().int().min(1).max(9999).optional() });
   try {
     const input = schema.parse(req.body);
+    const level = await pool.query('SELECT id,sort_order FROM school_levels WHERE code=$1',[input.levelCode]);
+    if (!level.rowCount) return res.status(404).json({ error: 'Learning level not found.' });
+    const numericSuffix = Number(input.name.match(/(\d+)/)?.[1] ?? 10);
+    const progressionOrder = input.progressionOrder ?? (Number(level.rows[0].sort_order) * 100 + numericSuffix);
     const result = await pool.query(
-      `INSERT INTO classes(level_id,name,stream,capacity)
-       SELECT id,$2,$3,$4 FROM school_levels WHERE code=$1 RETURNING *`,
-      [input.levelCode,input.name,input.stream ?? null,input.capacity ?? null],
+      `INSERT INTO classes(level_id,name,stream,capacity,progression_order)
+       VALUES($1,$2,$3,$4,$5) RETURNING *`,
+      [level.rows[0].id,input.name,input.stream ?? null,input.capacity ?? null,progressionOrder],
     );
     if (!result.rowCount) return res.status(404).json({ error: 'Learning level not found.' });
     await audit(req.user!.id,'class.created','class',result.rows[0].id,{name:input.name,level:input.levelCode},req.ip);
@@ -222,20 +460,26 @@ schoolRouter.get('/students', allowRoles(...adminRoles,'exams_officer'), async (
   try {
     const search = String(req.query.search ?? '').trim();
     const classId = String(req.query.classId ?? '').trim() || null;
+    const status = String(req.query.status ?? '').trim() || null;
+    const levelCode = String(req.query.levelCode ?? '').trim() || null;
     const result = await pool.query(
       `SELECT s.id,s.admission_number,s.first_name,s.middle_name,s.last_name,s.date_of_birth,s.gender,s.status,
-              sl.name AS level,c.name AS class_name,e.roll_number,
-              g.full_name AS primary_guardian,g.phone AS guardian_phone
+              sl.code AS level_code,sl.name AS level,c.name AS class_name,e.class_id AS current_class_id,e.roll_number,
+              e.promotion_decision,e.promotion_reason,
+              g.id AS guardian_id,g.full_name AS primary_guardian,g.relationship AS guardian_relationship,
+              g.phone AS guardian_phone,g.alternate_phone AS guardian_alternate_phone,g.email AS guardian_email,g.address AS guardian_address
          FROM students s JOIN school_levels sl ON sl.id=s.level_id
-         LEFT JOIN student_class_enrolments e ON e.student_id=s.id AND e.enrolment_status='active'
+         LEFT JOIN student_class_enrolments e ON e.student_id=s.id
           AND e.academic_year_id=(SELECT id FROM academic_years WHERE is_current=TRUE LIMIT 1)
          LEFT JOIN classes c ON c.id=e.class_id
          LEFT JOIN student_guardians sg ON sg.student_id=s.id AND sg.is_primary=TRUE
          LEFT JOIN guardians g ON g.id=sg.guardian_id
-        WHERE ($1='' OR s.admission_number ILIKE '%'||$1||'%' OR s.first_name ILIKE '%'||$1||'%' OR s.last_name ILIKE '%'||$1||'%')
+        WHERE ($1='' OR s.admission_number ILIKE '%'||$1||'%' OR s.first_name ILIKE '%'||$1||'%' OR COALESCE(s.middle_name,'') ILIKE '%'||$1||'%' OR s.last_name ILIKE '%'||$1||'%')
           AND ($2::uuid IS NULL OR e.class_id=$2)
+          AND ($3::text IS NULL OR s.status=$3)
+          AND ($4::text IS NULL OR sl.code=$4)
         ORDER BY LOWER(s.last_name),LOWER(s.first_name),LOWER(COALESCE(s.middle_name,'')) LIMIT 300`,
-      [search,classId],
+      [search,classId,status,levelCode],
     );
     res.json({ students: result.rows });
   } catch (error) { next(error); }
@@ -285,17 +529,98 @@ schoolRouter.post('/students', allowRoles(...adminRoles), async (req: AuthReques
   } catch (error) { next(error); }
 });
 
+
+schoolRouter.patch('/students/:studentId', allowRoles(...adminRoles), async (req:AuthRequest,res,next)=>{
+  const schema=z.object({
+    firstName:z.string().min(1).max(80),middleName:z.string().max(80).nullable(),lastName:z.string().min(1).max(80),
+    dateOfBirth:z.string().date().nullable(),gender:z.enum(['female','male','not_recorded']).nullable(),
+    levelCode:z.enum(['CRECHE','NURSERY','PRIMARY','JHS']),status:z.enum(['active','withdrawn','graduated','transferred']),classId:z.string().uuid().nullable(),
+    guardian:z.object({fullName:z.string().min(2).max(120),relationship:z.string().max(50).nullable(),phone:ghPhoneSchema,alternatePhone:ghPhoneSchema.nullable(),email:z.string().email().nullable(),address:z.string().max(250).nullable()}).nullable(),
+    repeatNextYear:z.boolean().default(false),repeatReason:z.string().max(500).optional(),
+  });
+  const client=await pool.connect();
+  try{
+    const input=schema.parse(req.body);const id=routeParam(req.params.studentId,'studentId');
+    if(input.repeatNextYear && input.status!=='active') return res.status(400).json({error:'Only an active learner can be included in next-year promotion or repetition.'});
+    await client.query('BEGIN');
+    const student=await client.query('SELECT id,admission_number FROM students WHERE id=$1',[id]);
+    if(!student.rowCount){await client.query('ROLLBACK');return res.status(404).json({error:'Student record not found.'});}
+    const level=await client.query('SELECT id FROM school_levels WHERE code=$1',[input.levelCode]);
+    if(!level.rowCount)throw new Error('Selected learning level is not available.');
+    await client.query(
+      `UPDATE students SET first_name=$2,middle_name=$3,last_name=$4,date_of_birth=$5,gender=$6,level_id=$7,status=$8,updated_at=NOW() WHERE id=$1`,
+      [id,input.firstName,input.middleName,input.lastName,input.dateOfBirth,input.gender,level.rows[0].id,input.status]);
+
+    const guardianLink=await client.query(
+      `SELECT g.id FROM student_guardians sg JOIN guardians g ON g.id=sg.guardian_id
+        WHERE sg.student_id=$1 AND sg.is_primary=TRUE LIMIT 1`,[id]);
+    if(input.guardian){
+      if(guardianLink.rowCount){
+        await client.query(
+          `UPDATE guardians SET full_name=$2,relationship=$3,phone=$4,alternate_phone=$5,email=$6,address=$7 WHERE id=$1`,
+          [guardianLink.rows[0].id,input.guardian.fullName,input.guardian.relationship,input.guardian.phone,input.guardian.alternatePhone,input.guardian.email,input.guardian.address]);
+      }else{
+        const guardian=await client.query(
+          `INSERT INTO guardians(full_name,relationship,phone,alternate_phone,email,address) VALUES($1,$2,$3,$4,$5,$6) RETURNING id`,
+          [input.guardian.fullName,input.guardian.relationship,input.guardian.phone,input.guardian.alternatePhone,input.guardian.email,input.guardian.address]);
+        await client.query(`INSERT INTO student_guardians(student_id,guardian_id,is_primary) VALUES($1,$2,TRUE)`,[id,guardian.rows[0].id]);
+      }
+    }else if(guardianLink.rowCount){
+      await client.query('DELETE FROM student_guardians WHERE student_id=$1 AND guardian_id=$2',[id,guardianLink.rows[0].id]);
+    }
+
+    const currentYear=await client.query('SELECT id FROM academic_years WHERE is_current=TRUE LIMIT 1');
+    if(input.repeatNextYear && !currentYear.rowCount) throw new Error('A current date-based academic year is required before recording a repeat request.');
+    if(currentYear.rowCount){
+      const currentEnrolment=await client.query(
+        `SELECT id FROM student_class_enrolments WHERE student_id=$1 AND academic_year_id=$2 LIMIT 1`,[id,currentYear.rows[0].id]);
+      if(input.classId){
+        const classLevel=await client.query('SELECT level_id FROM classes WHERE id=$1 AND is_active=TRUE',[input.classId]);
+        if(!classLevel.rowCount)throw new Error('The selected class does not exist or is inactive.');
+        if(classLevel.rows[0].level_id!==level.rows[0].id)throw new Error('The selected class does not belong to the selected learning level.');
+        const enrolmentStatus=input.status==='active'?'active':input.status==='withdrawn'?'withdrawn':input.status==='transferred'?'transferred':'completed';
+        if(currentEnrolment.rowCount){
+          await client.query(`UPDATE student_class_enrolments SET class_id=$2,enrolment_status=$3 WHERE id=$1`,[currentEnrolment.rows[0].id,input.classId,enrolmentStatus]);
+        }else if(input.status==='active'){
+          await client.query(`INSERT INTO student_class_enrolments(student_id,academic_year_id,class_id) VALUES($1,$2,$3)`,[id,currentYear.rows[0].id,input.classId]);
+        }
+      } else if(currentEnrolment.rowCount) {
+        const enrolmentStatus=input.status==='active'?'active':input.status==='withdrawn'?'withdrawn':input.status==='transferred'?'transferred':'completed';
+        await client.query(`UPDATE student_class_enrolments SET enrolment_status=$2 WHERE id=$1`,[currentEnrolment.rows[0].id,enrolmentStatus]);
+      }
+      if(currentEnrolment.rowCount){
+        if(input.repeatNextYear){
+          await client.query(
+            `UPDATE student_class_enrolments SET promotion_decision='repeat',promotion_reason=$2 WHERE id=$1`,
+            [currentEnrolment.rows[0].id,input.repeatReason?.trim()||'Parent requested the learner to repeat this grade.']);
+        }else{
+          await client.query(
+            `UPDATE student_class_enrolments SET promotion_decision=NULL,promotion_reason=NULL WHERE id=$1 AND promotion_decision='repeat'`,
+            [currentEnrolment.rows[0].id]);
+        }
+      }else if(input.repeatNextYear){
+        throw new Error('This student has no enrolment in the current academic year. Add a class enrolment before recording a repeat request.');
+      }
+    }
+    await client.query('COMMIT');
+    await audit(req.user!.id,'student.updated','student',id,{admissionNumber:student.rows[0].admission_number,status:input.status,repeatNextYear:input.repeatNextYear},req.ip);
+    res.json({updated:true,admissionNumber:student.rows[0].admission_number});
+  }catch(error){await client.query('ROLLBACK').catch(()=>undefined);next(error);}finally{client.release();}
+});
+
 schoolRouter.get('/teacher/classes', allowRoles(...scoreRoles), async (req: AuthRequest, res, next) => {
   try {
     const teacherId = await getTeacherId(req.user!.id);
     if (!teacherId) return res.json({ classes: [] });
     const result = await pool.query(
       `SELECT c.id,c.name,c.stream,sl.name AS level,sl.code AS level_code,tca.is_class_teacher,
-              COUNT(DISTINCT e.student_id)::int AS student_count
+              COUNT(DISTINCT s.id)::int AS student_count
          FROM teacher_class_assignments tca JOIN classes c ON c.id=tca.class_id
          JOIN school_levels sl ON sl.id=c.level_id
          LEFT JOIN student_class_enrolments e ON e.class_id=c.id AND e.academic_year_id=tca.academic_year_id AND e.enrolment_status='active'
-        WHERE tca.teacher_id=$1 AND tca.academic_year_id=(SELECT id FROM academic_years WHERE is_current=TRUE LIMIT 1)
+         LEFT JOIN students s ON s.id=e.student_id AND s.status='active'
+        WHERE c.is_active=TRUE AND tca.teacher_id=$1
+          AND tca.academic_year_id=(SELECT id FROM academic_years WHERE is_current=TRUE LIMIT 1)
         GROUP BY c.id,sl.name,sl.code,sl.sort_order,tca.is_class_teacher ORDER BY sl.sort_order,c.name`,[teacherId],
     );
     res.json({ classes: result.rows });
@@ -308,7 +633,7 @@ schoolRouter.get('/teacher/classes/:classId/students', allowRoles(...scoreRoles)
     const result = await pool.query(
       `SELECT s.id,s.admission_number,s.first_name,s.middle_name,s.last_name,e.roll_number
          FROM student_class_enrolments e JOIN students s ON s.id=e.student_id
-        WHERE e.class_id=$1 AND e.enrolment_status='active'
+        WHERE e.class_id=$1 AND e.enrolment_status='active' AND s.status='active'
           AND e.academic_year_id=(SELECT id FROM academic_years WHERE is_current=TRUE LIMIT 1)
         ORDER BY NULLIF(e.roll_number,'') NULLS LAST,s.last_name,s.first_name`,[routeParam(req.params.classId, 'classId')],
     );
@@ -345,9 +670,9 @@ schoolRouter.post('/assessments/with-scores', allowRoles(...scoreRoles), async (
     if (!(await teacherHasClass(req.user!,input.classId))) return res.status(403).json({error:'This class is not assigned to your account.'});
     const teacherId = await getTeacherId(req.user!.id);
     if (!teacherId && req.user!.role === 'teacher') return res.status(403).json({error:'Your teacher profile is not configured. Contact the administrator.'});
-    const term = await client.query('SELECT academic_year_id,status FROM academic_terms WHERE id=$1',[input.termId]);
+    const term = await client.query('SELECT academic_year_id,status,is_current FROM academic_terms WHERE id=$1',[input.termId]);
     if (!term.rowCount) return res.status(404).json({error:'Academic term not found.'});
-    if (term.rows[0].status !== 'open') return res.status(409).json({error:'The selected term is not open for mark entry.'});
+    if (term.rows[0].status !== 'open' || !term.rows[0].is_current) return res.status(409).json({error:'The selected term is not the current open term for teacher mark entry.'});
     const yearId = term.rows[0].academic_year_id;
     const subjectAssignment = await client.query(
       `SELECT teacher_id FROM class_subject_assignments WHERE class_id=$1 AND subject_id=$2 AND academic_year_id=$3
@@ -398,9 +723,9 @@ schoolRouter.post('/assessments', allowRoles(...scoreRoles), async (req: AuthReq
     if (!(await teacherHasClass(req.user!,input.classId))) return res.status(403).json({error:'This class is not assigned to your account.'});
     const teacherId = await getTeacherId(req.user!.id);
     if (!teacherId && req.user!.role === 'teacher') return res.status(403).json({error:'Your teacher profile is not configured. Contact the administrator.'});
-    const year = await pool.query('SELECT academic_year_id,status FROM academic_terms WHERE id=$1',[input.termId]);
+    const year = await pool.query('SELECT academic_year_id,status,is_current FROM academic_terms WHERE id=$1',[input.termId]);
     if (!year.rowCount) return res.status(404).json({error:'Academic term not found.'});
-    if (year.rows[0].status !== 'open') return res.status(409).json({error:'The selected term is not open for mark entry.'});
+    if (year.rows[0].status !== 'open' || !year.rows[0].is_current) return res.status(409).json({error:'The selected term is not the current open term for teacher mark entry.'});
     const subjectAssignment = await pool.query(
       `SELECT 1 FROM class_subject_assignments WHERE class_id=$1 AND subject_id=$2 AND academic_year_id=$3
          AND ($4::uuid IS NULL OR teacher_id=$4)`,
@@ -435,7 +760,13 @@ schoolRouter.post('/assessments/:assessmentId/scores', allowRoles(...scoreRoles)
     if (!assessment.rowCount) return res.status(404).json({error:'Assessment not found.'});
     const a = assessment.rows[0];
     if (!(await teacherHasClass(req.user!,a.class_id,a.academic_year_id))) return res.status(403).json({error:'You are not assigned to this class.'});
-    if (req.user!.role === 'teacher' && a.teacher_id !== await getTeacherId(req.user!.id)) return res.status(403).json({error:'Only the assigned subject teacher can edit these marks.'});
+    if (req.user!.role === 'teacher') {
+      if (a.teacher_id !== await getTeacherId(req.user!.id)) return res.status(403).json({error:'Only the assigned subject teacher can edit these marks.'});
+      const termAccess = await client.query('SELECT status,is_current FROM academic_terms WHERE id=$1',[a.term_id]);
+      if (!termAccess.rowCount || termAccess.rows[0].status !== 'open' || !termAccess.rows[0].is_current) {
+        return res.status(409).json({error:'Teacher mark entry is closed for this academic term. Ask an administrator to reopen the current term if further changes are required.'});
+      }
+    }
     if (a.status === 'locked') return res.status(409).json({error:'This assessment has been locked.'});
     for (const item of input.scores) if (item.score > Number(a.maximum_score)) return res.status(400).json({error:`A score cannot exceed ${a.maximum_score}.`});
     const ids = input.scores.map(s=>s.studentId);
@@ -496,9 +827,9 @@ schoolRouter.post('/exam-scores/bulk', allowRoles(...scoreRoles), async (req: Au
   const client = await pool.connect();
   try {
     const input = schema.parse(req.body);
-    const term = await client.query('SELECT academic_year_id,status FROM academic_terms WHERE id=$1',[input.termId]);
+    const term = await client.query('SELECT academic_year_id,status,is_current FROM academic_terms WHERE id=$1',[input.termId]);
     if (!term.rowCount) return res.status(404).json({error:'Academic term not found.'});
-    if (term.rows[0].status !== 'open') return res.status(409).json({error:'The selected term is not open for mark entry.'});
+    if (term.rows[0].status !== 'open' || !term.rows[0].is_current) return res.status(409).json({error:'The selected term is not the current open term for teacher mark entry.'});
     if (!(await teacherHasClass(req.user!,input.classId,term.rows[0].academic_year_id))) return res.status(403).json({error:'This class is not assigned to your account.'});
     const teacherId = await getTeacherId(req.user!.id);
     const assigned = await client.query(
@@ -563,6 +894,8 @@ schoolRouter.get('/reports/cards', allowRoles(...scoreRoles), async (req: AuthRe
   try {
     const termId = String(req.query.termId ?? '').trim() || null;
     const classId = String(req.query.classId ?? '').trim() || null;
+    const status = String(req.query.status ?? '').trim() || null;
+    const levelCode = String(req.query.levelCode ?? '').trim() || null;
     if (!termId) return res.status(400).json({error:'Choose an academic term.'});
     if (classId && !(await teacherHasClass(req.user!,classId))) return res.status(403).json({error:'This class is not assigned to your account.'});
     const result = await pool.query(
@@ -605,7 +938,7 @@ schoolRouter.post('/reports/generate', allowRoles(...adminRoles), async (req: Au
     const students = await client.query(
       `SELECT e.id AS enrolment_id,e.student_id,s.first_name,s.last_name
          FROM student_class_enrolments e JOIN students s ON s.id=e.student_id
-        WHERE e.class_id=$1 AND e.academic_year_id=$2 AND e.enrolment_status='active'
+        WHERE e.class_id=$1 AND e.academic_year_id=$2 AND e.enrolment_status='active' AND s.status='active'
         ORDER BY s.last_name,s.first_name`,[input.classId,term.rows[0].academic_year_id],
     );
     const subjects = await client.query(
@@ -722,6 +1055,12 @@ schoolRouter.patch('/reports/cards/:reportCardId', allowRoles(...scoreRoles), as
     const card = await pool.query('SELECT * FROM report_cards WHERE id=$1',[routeParam(req.params.reportCardId, 'reportCardId')]);
     if (!card.rowCount) return res.status(404).json({error:'Report card not found.'});
     if (!(await teacherHasClass(req.user!,card.rows[0].class_id))) return res.status(403).json({error:'This class is not assigned to your account.'});
+    if (req.user!.role === 'teacher') {
+      const termAccess = await pool.query('SELECT status,is_current FROM academic_terms WHERE id=$1',[card.rows[0].term_id]);
+      if (!termAccess.rowCount || termAccess.rows[0].status !== 'open' || !termAccess.rows[0].is_current) {
+        return res.status(409).json({error:'Report details cannot be changed because teacher entry is closed for this term.'});
+      }
+    }
     if (card.rows[0].status === 'headteacher_approved') return res.status(409).json({error:'Approved report cards are locked. An administrator must return the card before it can be edited.'});
     if (input.attendancePresent !== undefined && input.attendanceTotal !== undefined && input.attendancePresent > input.attendanceTotal) return res.status(400).json({error:'Attendance present cannot exceed attendance total.'});
     await pool.query(
@@ -746,6 +1085,12 @@ schoolRouter.post('/reports/cards/:reportCardId/submit', allowRoles(...scoreRole
     const card = await pool.query('SELECT * FROM report_cards WHERE id=$1',[routeParam(req.params.reportCardId, 'reportCardId')]);
     if (!card.rowCount) return res.status(404).json({error:'Report card not found.'});
     if (!(await teacherHasClass(req.user!,card.rows[0].class_id))) return res.status(403).json({error:'This class is not assigned to your account.'});
+    if (req.user!.role === 'teacher') {
+      const termAccess = await pool.query('SELECT status,is_current FROM academic_terms WHERE id=$1',[card.rows[0].term_id]);
+      if (!termAccess.rowCount || termAccess.rows[0].status !== 'open' || !termAccess.rows[0].is_current) {
+        return res.status(409).json({error:'Report submission is closed for this term. Ask an administrator to reopen the current term if submission is still required.'});
+      }
+    }
     if (card.rows[0].status === 'headteacher_approved') return res.status(409).json({error:'This report card is already approved.'});
     const incomplete = await pool.query(
       `SELECT COUNT(*)::int AS missing FROM report_card_subjects WHERE report_card_id=$1
@@ -795,23 +1140,95 @@ schoolRouter.post('/reports/cards/:reportCardId/approve', allowRoles('super_admi
 
 schoolRouter.get('/admin/teachers', allowRoles(...adminRoles), async (_req,res,next)=>{
   try {
-    const result=await pool.query(`SELECT t.id,u.full_name,u.email,u.phone,t.staff_number,t.employment_status FROM teachers t JOIN school_users u ON u.id=t.user_id ORDER BY u.full_name`);
+    const result=await pool.query(`SELECT t.id,u.full_name,u.email,u.phone,t.staff_number,t.employment_status,u.is_active FROM teachers t JOIN school_users u ON u.id=t.user_id ORDER BY u.full_name`);
     res.json({teachers:result.rows});
   } catch(error){next(error);}
 });
 
+
+schoolRouter.get('/admin/teachers/:teacherId', allowRoles(...adminRoles), async (req,res,next)=>{
+  try{
+    const id=routeParam(req.params.teacherId,'teacherId');
+    const teacher=await pool.query(
+      `SELECT t.id,t.staff_number,t.employment_status,u.id AS user_id,u.full_name,u.email,u.phone,u.is_active
+         FROM teachers t JOIN school_users u ON u.id=t.user_id WHERE t.id=$1`,[id]);
+    if(!teacher.rowCount)return res.status(404).json({error:'Teacher not found.'});
+    const assignments=await pool.query(
+      `SELECT tca.id,tca.academic_year_id,ay.name AS academic_year,tca.class_id,c.name AS class_name,
+              tca.is_class_teacher,
+              COALESCE(json_agg(json_build_object('id',s.id,'name',s.name,'code',s.code) ORDER BY s.sort_order,s.name)
+                FILTER(WHERE s.id IS NOT NULL),'[]') AS subjects
+         FROM teacher_class_assignments tca JOIN classes c ON c.id=tca.class_id
+         JOIN academic_years ay ON ay.id=tca.academic_year_id
+         LEFT JOIN class_subject_assignments csa ON csa.class_id=c.id AND csa.academic_year_id=tca.academic_year_id AND csa.teacher_id=tca.teacher_id
+         LEFT JOIN subjects s ON s.id=csa.subject_id
+        WHERE tca.teacher_id=(SELECT id FROM teachers WHERE id=$1)
+        GROUP BY tca.id,ay.name,ay.start_date,c.name ORDER BY ay.start_date DESC NULLS LAST,c.name`,[id]);
+    res.json({teacher:teacher.rows[0],assignments:assignments.rows});
+  }catch(error){next(error);}
+});
+
+schoolRouter.patch('/admin/teachers/:teacherId', allowRoles(...adminRoles), async (req:AuthRequest,res,next)=>{
+  const schema=z.object({
+    fullName:z.string().min(2).max(120),email:z.string().email(),phone:ghPhoneSchema.nullable(),
+    employmentStatus:z.enum(['active','inactive','left']),temporaryPassword:z.string().min(12).max(100).optional(),
+    assignments:z.array(z.object({academicYearId:z.string().uuid(),classId:z.string().uuid(),subjectIds:z.array(z.string().uuid()),isClassTeacher:z.boolean()})).max(100),
+    assignmentYears:z.array(z.string().uuid()).max(30),
+  });
+  const client=await pool.connect();
+  try{
+    const input=schema.parse(req.body);const id=routeParam(req.params.teacherId,'teacherId');
+    const teacher=await client.query('SELECT id,user_id FROM teachers WHERE id=$1',[id]);
+    if(!teacher.rowCount)return res.status(404).json({error:'Teacher not found.'});
+    await client.query('BEGIN');
+    if(input.temporaryPassword){
+      const hash=await bcrypt.hash(input.temporaryPassword,12);
+      await client.query(`UPDATE school_users SET password_hash=$2,updated_at=NOW() WHERE id=$1`,[teacher.rows[0].user_id,hash]);
+    }
+    await client.query(
+      `UPDATE school_users SET full_name=$2,email=lower($3),phone=$4,is_active=$5,updated_at=NOW() WHERE id=$1`,
+      [teacher.rows[0].user_id,input.fullName,input.email,input.phone,input.employmentStatus==='active'],
+    );
+    await client.query(`UPDATE teachers SET employment_status=$2 WHERE id=$1`,[id,input.employmentStatus]);
+    const years=[...new Set([...input.assignmentYears,...input.assignments.map(a=>a.academicYearId)])];
+    if(years.length){
+      await client.query(`DELETE FROM class_subject_assignments WHERE teacher_id=$1 AND academic_year_id=ANY($2::uuid[])`,[id,years]);
+      await client.query(`DELETE FROM teacher_class_assignments WHERE teacher_id=$1 AND academic_year_id=ANY($2::uuid[])`,[id,years]);
+    }
+    for(const assignment of input.assignments){
+      const klass=await client.query('SELECT level_id FROM classes WHERE id=$1 AND is_active=TRUE',[assignment.classId]);
+      if(!klass.rowCount)throw new Error('One of the assigned classes is unavailable or inactive.');
+      if(!assignment.subjectIds.length&&!assignment.isClassTeacher)throw new Error('Each teaching responsibility needs a subject or class-teacher designation.');
+      await client.query(
+        `INSERT INTO teacher_class_assignments(teacher_id,class_id,academic_year_id,is_class_teacher)
+         VALUES($1,$2,$3,$4)`,[id,assignment.classId,assignment.academicYearId,assignment.isClassTeacher]);
+      for(const subjectId of assignment.subjectIds){
+        const subject=await client.query('SELECT level_id FROM subjects WHERE id=$1 AND is_active=TRUE',[subjectId]);
+        if(!subject.rowCount||subject.rows[0].level_id!==klass.rows[0].level_id)throw new Error('A selected subject does not belong to the chosen class level.');
+        await client.query(
+          `INSERT INTO class_subject_assignments(class_id,subject_id,academic_year_id,teacher_id)
+           VALUES($1,$2,$3,$4) ON CONFLICT(class_id,subject_id,academic_year_id)
+           DO UPDATE SET teacher_id=EXCLUDED.teacher_id`,[assignment.classId,subjectId,assignment.academicYearId,id]);
+      }
+    }
+    await client.query('COMMIT');
+    await audit(req.user!.id,'teacher.updated','teacher',id,{employmentStatus:input.employmentStatus,assignmentCount:input.assignments.length,passwordChanged:Boolean(input.temporaryPassword)},req.ip);
+    res.json({updated:true});
+  }catch(error){await client.query('ROLLBACK').catch(()=>undefined);next(error);}finally{client.release();}
+});
+
 schoolRouter.post('/admin/teachers', allowRoles(...adminRoles), async (req:AuthRequest,res,next)=>{
-  const schema=z.object({fullName:z.string().min(2).max(120),email:z.string().email(),phone:ghPhoneSchema.optional(),staffNumber:z.string().max(40).optional(),temporaryPassword:z.string().min(12).max(100)});
+  const schema=z.object({fullName:z.string().min(2).max(120),email:z.string().email(),phone:ghPhoneSchema.optional(),temporaryPassword:z.string().min(12).max(100)});
   const client=await pool.connect();
   try{
     const input=schema.parse(req.body);
     await client.query('BEGIN');
     const hash=await bcrypt.hash(input.temporaryPassword,12);
     const user=await client.query(`INSERT INTO school_users(full_name,email,phone,password_hash,role) VALUES($1,lower($2),$3,$4,'teacher') RETURNING id,full_name,email,role`,[input.fullName,input.email,input.phone??null,hash]);
-    const teacher=await client.query(`INSERT INTO teachers(user_id,staff_number) VALUES($1,$2) RETURNING id`,[user.rows[0].id,input.staffNumber??null]);
+    const teacher=await client.query(`INSERT INTO teachers(user_id) VALUES($1) RETURNING id,staff_number`,[user.rows[0].id]);
     await client.query('COMMIT');
     await audit(req.user!.id,'teacher.created','teacher',teacher.rows[0].id,{email:input.email},req.ip);
-    res.status(201).json({teacher:{...user.rows[0],teacherId:teacher.rows[0].id}});
+    res.status(201).json({teacher:{...user.rows[0],teacherId:teacher.rows[0].id,staffNumber:teacher.rows[0].staff_number}});
   }catch(error){await client.query('ROLLBACK').catch(()=>undefined);next(error);}finally{client.release();}
 });
 

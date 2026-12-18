@@ -1,0 +1,44 @@
+{
+  "expo": {
+    "name": "Green Leaf Teacher",
+    "slug": "green-leaf-teacher",
+    "scheme": "greenleafteacher",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "light",
+    "newArchEnabled": true,
+    "splash": {
+      "image": "./assets/green-leaf-school-logo.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#FFFFFF"
+    },
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "gh.greenleafschool.teacher"
+    },
+    "android": {
+      "package": "gh.greenleafschool.teacher",
+      "adaptiveIcon": {
+        "backgroundColor": "#FFFFFF",
+        "foregroundImage": "./assets/green-leaf-school-logo.png"
+      }
+    },
+    "androidStatusBar": {
+      "backgroundColor": "#FFFFFF",
+      "barStyle": "dark-content",
+      "translucent": true
+    },
+    "androidNavigationBar": {
+      "backgroundColor": "#F6F6F4",
+      "barStyle": "dark-content"
+    },
+    "plugins": [
+      "expo-secure-store"
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "SET_EAS_PROJECT_ID_AFTER_EAS_INIT"
+      }
+    }
+  }
+}

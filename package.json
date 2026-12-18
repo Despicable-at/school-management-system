@@ -1,0 +1,13 @@
+{
+  "name": "green-leaf-school-suite",
+  "private": true,
+  "version": "1.0.0",
+  "workspaces": ["apps/api", "apps/admin-web"],
+  "scripts": {
+    "dev:api": "npm run dev --workspace @greenleaf/api",
+    "dev:admin": "npm run dev --workspace @greenleaf/admin-web",
+    "dev:teacher": "cd apps/teacher-mobile && npx expo start",
+    "db:migrate": "npm run db:migrate --workspace @greenleaf/api",
+    "db:bootstrap-admin": "npm run db:bootstrap-admin --workspace @greenleaf/api"
+  }
+}

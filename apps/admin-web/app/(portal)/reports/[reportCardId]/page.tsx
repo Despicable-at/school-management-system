@@ -76,7 +76,7 @@ export default function ReportCardDetailPage(){
   }
 
   if(error&&!card)return <div className="page-stack"><Link href="/reports" className="back-link"><ArrowLeft size={16}/> Back to report cards</Link><div className="notice error">{error}</div></div>;
-  if(!card)return <div className="app-loading"><span>Loading report card…</span></div>;
+  if(!card)return <div className="page-stack skeleton-detail" aria-label="Loading report card">{Array.from({length:7},(_,i)=><span key={i}/>)}</div>;
 
   const canHeadteacherReview=['super_admin','admin','headteacher'].includes(userRole);
   const isAwaitingHeadteacher=card.status==='teacher_submitted'&&canHeadteacherReview;
@@ -87,7 +87,7 @@ export default function ReportCardDetailPage(){
     <div className="report-review-strip screen-only"><span className={`status-pill ${card.status==='headteacher_approved'?'success':card.status==='teacher_submitted'?'warning':'muted-status'}`}>{card.status.replaceAll('_',' ')}</span>{card.grading_review_required&&<span className="review-flag"><AlertTriangle size={14}/> Grading-rule review required</span>}{card.approved_by_name&&<span className="muted tiny">Approved by {card.approved_by_name}</span>}</div>
 
     {isAwaitingHeadteacher&&<section className="panel headteacher-approval-panel screen-only">
-      <div className="panel-head"><div><p className="eyebrow">HEADTEACHER REVIEW</p><h3>Add the headteacher's remark</h3><p className="muted tiny">Choose one approved remark. Save it before approving the report card.</p></div><span className="status-pill warning">Awaiting approval</span></div>
+      <div className="panel-head"><div><p className="eyebrow">HEADTEACHER REVIEW</p><h3>Add the headteacher's remark</h3><p className="muted tiny">Select and save a remark before approval.</p></div><span className="status-pill warning">Awaiting approval</span></div>
       {card.grading_review_required&&<div className="notice error"><AlertTriangle size={16}/><span>{card.grading_review_note||'A grading-rule review must be resolved before this report can be approved.'}</span></div>}
       <div className="field headteacher-remark-field"><label htmlFor="headteacher-remark">Headteacher's remark *</label><select id="headteacher-remark" value={selectedRemark} onChange={e=>{setSelectedRemark(e.target.value);setActionMessage('');}}><option value="">Choose a remark</option>{HEADTEACHER_REMARKS.map(remark=><option key={remark} value={remark}>{remark}</option>)}</select></div>
       {actionMessage&&<div className="notice success"><CheckCircle2 size={16}/>{actionMessage}</div>}

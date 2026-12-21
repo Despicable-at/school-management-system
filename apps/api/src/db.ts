@@ -3,12 +3,13 @@ import { env } from './config.js';
 
 const { Pool } = pg;
 
-// Use the Neon pooled connection string for the running API. Use the direct
-// connection string for one-off pg_dump/restore and database administration.
+// Use Neon's pooled connection string for the running API. Vercel can create
+// multiple warm function instances, so keep each instance's client pool small.
+// Use the direct connection string for one-off pg_dump/restore and administration.
 export const pool = new Pool({
   connectionString: env.DATABASE_URL,
-  max: 8,
-  idleTimeoutMillis: 30_000,
+  max: 3,
+  idleTimeoutMillis: 20_000,
   connectionTimeoutMillis: 12_000,
   allowExitOnIdle: true,
 });

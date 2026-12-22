@@ -186,10 +186,23 @@ schoolRouter.post('/admin/academic-years/:yearId/terms', allowRoles(...adminRole
   try {
     const input = schema.parse(req.body);
     const yearId=routeParam(req.params.yearId,'yearId');
-    const yearExists=await pool.query('SELECT id,start_date,end_date FROM academic_years WHERE id=$1',[yearId]);
-    if(!yearExists.rowCount)return res.status(404).json({error:'Academic year not found.'});
-    if(yearExists.rows[0].start_date && input.startDate < String(yearExists.rows[0].start_date).slice(0,10)) return res.status(400).json({error:'The term must start on or after the academic year start date.'});
-    if(yearExists.rows[0].end_date && input.endDate > String(yearExists.rows[0].end_date).slice(0,10)) return res.status(400).json({error:'The term must end on or before the academic year end date.'});
+    // Compare DATE values inside PostgreSQL. node-postgres parses DATE columns
+    // into JavaScript Date objects by default; String(date).slice(0, 10) is not
+    // an ISO date (e.g. 'Tue Sep 08') and causes incorrect lexical comparisons.
+    const yearBounds = await pool.query(
+      `SELECT
+         (start_date IS NOT NULL AND $2::date < start_date) AS starts_before_year,
+         (end_date IS NOT NULL AND $3::date > end_date) AS ends_after_year
+       FROM academic_years WHERE id=$1`,
+      [yearId, input.startDate, input.endDate],
+    );
+    if (!yearBounds.rowCount) return res.status(404).json({ error: 'Academic year not found.' });
+    if (yearBounds.rows[0].starts_before_year) {
+      return res.status(400).json({ error: 'The term must start on or after the academic year start date.' });
+    }
+    if (yearBounds.rows[0].ends_after_year) {
+      return res.status(400).json({ error: 'The term must end on or before the academic year end date.' });
+    }
     const duplicate=await pool.query('SELECT 1 FROM academic_terms WHERE academic_year_id=$1 AND term_number=$2 LIMIT 1',[yearId,input.termNumber]);
     if(duplicate.rowCount)return res.status(409).json({error:'This academic year already has a term with that term number. Edit the existing term instead.'});
     const overlap=await pool.query(`SELECT name FROM academic_terms WHERE academic_year_id=$1 AND start_date <= $3::date AND end_date >= $2::date LIMIT 1`,[yearId,input.startDate,input.endDate]);
@@ -271,11 +284,21 @@ schoolRouter.patch('/admin/terms/:termId', allowRoles(...adminRoles), async (req
     const input = schema.parse(req.body);
     const id = routeParam(req.params.termId, 'termId');
     const old = await pool.query(
-      `SELECT t.academic_year_id,ay.start_date AS year_start_date,ay.end_date AS year_end_date
-         FROM academic_terms t JOIN academic_years ay ON ay.id=t.academic_year_id WHERE t.id=$1`, [id]);
+      `SELECT t.academic_year_id,
+              (ay.start_date IS NOT NULL AND $2::date < ay.start_date) AS starts_before_year,
+              (ay.end_date IS NOT NULL AND $3::date > ay.end_date) AS ends_after_year
+         FROM academic_terms t
+         JOIN academic_years ay ON ay.id=t.academic_year_id
+        WHERE t.id=$1`,
+      [id, input.startDate, input.endDate],
+    );
     if (!old.rowCount) return res.status(404).json({ error: 'Academic term not found.' });
-    if(old.rows[0].year_start_date && input.startDate < String(old.rows[0].year_start_date).slice(0,10)) return res.status(400).json({error:'The term must start on or after the academic year start date.'});
-    if(old.rows[0].year_end_date && input.endDate > String(old.rows[0].year_end_date).slice(0,10)) return res.status(400).json({error:'The term must end on or before the academic year end date.'});
+    if (old.rows[0].starts_before_year) {
+      return res.status(400).json({ error: 'The term must start on or after the academic year start date.' });
+    }
+    if (old.rows[0].ends_after_year) {
+      return res.status(400).json({ error: 'The term must end on or before the academic year end date.' });
+    }
     const duplicate=await pool.query('SELECT 1 FROM academic_terms WHERE academic_year_id=$1 AND term_number=$2 AND id<>$3 LIMIT 1',[old.rows[0].academic_year_id,input.termNumber,id]);
     if(duplicate.rowCount)return res.status(409).json({error:'This academic year already has another term with that term number.'});
     const overlap=await pool.query(`SELECT name FROM academic_terms WHERE academic_year_id=$1 AND id<>$4 AND start_date <= $3::date AND end_date >= $2::date LIMIT 1`,[old.rows[0].academic_year_id,input.startDate,input.endDate,id]);
@@ -383,9 +406,7 @@ schoolRouter.delete('/admin/classes/:classId', allowRoles(...adminRoles), async 
         (SELECT COUNT(*)::int FROM report_cards WHERE promoted_to_class_id=$1) AS report_promotion_destinations,
         (SELECT COUNT(*)::int FROM student_attendance WHERE class_id=$1) AS attendance_records,
         (SELECT COUNT(*)::int FROM examination_papers WHERE class_id=$1) AS examination_papers`,[id]);
-    type ClassDependencies = { enrolments: number; teacher_assignments: number; subject_assignments: number; reports: number; assessments: number; exam_scores: number; promotion_destinations: number; enrolment_promotion_destinations: number; report_promotion_destinations: number; attendance_records: number; examination_papers: number };
-    const d = dependencies.rows[0] as ClassDependencies;
-    const linked = Object.values(d).reduce<number>((total, value) => total + Number(value ?? 0), 0);
+    const d=dependencies.rows[0];const linked=Object.values(d).reduce<number>((n,v)=>n+Number(v),0);
     if(linked>0)return res.status(409).json({error:`This class has linked records (enrolments: ${d.enrolments}, teacher assignments: ${d.teacher_assignments}, subject assignments: ${d.subject_assignments}, reports: ${d.reports}, assessments: ${d.assessments}, exam scores: ${d.exam_scores}, attendance: ${d.attendance_records}, examination papers: ${d.examination_papers}, promotion destinations: ${Number(d.promotion_destinations)+Number(d.enrolment_promotion_destinations)+Number(d.report_promotion_destinations)}). Deactivate it instead of deleting it.`});
     await pool.query('DELETE FROM classes WHERE id=$1',[id]);
     await audit(req.user!.id,'class.deleted','class',id,{name:klass.rows[0].name},req.ip);

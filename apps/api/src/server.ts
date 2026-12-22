@@ -1,13 +1,25 @@
 import express from 'express';
+import type { RequestHandler } from 'express';
 import cors from 'cors';
-import helmet from 'helmet';
-import rateLimit from 'express-rate-limit';
+import { createRequire } from 'node:module';
+import { rateLimit } from 'express-rate-limit';
 import { env } from './config.js';
 import { pool } from './db.js';
 import { authRouter } from './routes/auth.js';
 import { schoolRouter } from './routes/school.js';
 import { syncAcademicCalendar } from './services/academic-calendar.js';
 import { errorHandler, notFound } from './middleware/errors.js';
+
+// Helmet 8's CommonJS callable export can be mis-identified by TypeScript's
+// NodeNext declaration resolution. Load its CommonJS runtime entry explicitly
+// and describe the small part of its API used by this server.
+const nodeRequire = createRequire(import.meta.url);
+type HelmetFactory = (options?: {
+  crossOriginResourcePolicy?: {
+    policy?: 'same-origin' | 'same-site' | 'cross-origin';
+  };
+}) => RequestHandler;
+const helmet = nodeRequire('helmet') as HelmetFactory;
 
 const app = express();
 const allowedOrigins = env.ADMIN_WEB_ORIGIN.split(',').map(value => value.trim().replace(/\/$/, '')).filter(Boolean);

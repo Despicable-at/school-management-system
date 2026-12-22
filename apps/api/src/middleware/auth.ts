@@ -10,7 +10,11 @@ export async function authenticate(req: AuthRequest, res: Response, next: NextFu
   if (!token) return res.status(401).json({ error: 'Sign in to continue.' });
 
   try {
-    const decoded = jwt.verify(token, env.JWT_SECRET) as jwt.JwtPayload & { sub: string };
+    const decoded = jwt.verify(token, env.JWT_SECRET, {
+      algorithms: ['HS256'],
+      issuer: 'green-leaf-school-api',
+      audience: 'green-leaf-school-apps',
+    }) as jwt.JwtPayload & { sub: string };
     if (!decoded.sub) return res.status(401).json({ error: 'Your session is invalid. Please sign in again.' });
 
     const account = await pool.query(

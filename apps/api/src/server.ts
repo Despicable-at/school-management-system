@@ -9,23 +9,28 @@ import { authRouter } from './routes/auth.js';
 import { schoolRouter } from './routes/school.js';
 import { syncAcademicCalendar } from './services/academic-calendar.js';
 import { errorHandler, notFound } from './middleware/errors.js';
+import { PostgresRateLimitStore } from './services/postgres-rate-limit-store.js';
 
 // Helmet 8's CommonJS callable export can be mis-identified by TypeScript's
 // NodeNext declaration resolution. Load its CommonJS runtime entry explicitly
-// and describe the small part of its API used by this server.
+// and describe the middleware factory used by this server.
 const nodeRequire = createRequire(import.meta.url);
-type HelmetFactory = (options?: {
-  crossOriginResourcePolicy?: {
-    policy?: 'same-origin' | 'same-site' | 'cross-origin';
-  };
-}) => RequestHandler;
+type HelmetFactory = () => RequestHandler;
 const helmet = nodeRequire('helmet') as HelmetFactory;
 
 const app = express();
+// Vercel overwrites forwarded-IP headers at its edge. Trust only the single
+// platform proxy so req.ip-based limiting/audit logs use the client address.
+if (process.env.VERCEL === '1') app.set('trust proxy', 1);
 const allowedOrigins = env.ADMIN_WEB_ORIGIN.split(',').map(value => value.trim().replace(/\/$/, '')).filter(Boolean);
 
 app.disable('x-powered-by');
-app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
+app.use(helmet());
+// API responses include student and staff records; never allow shared/browser caching.
+app.use((_req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store');
+  next();
+});
 app.use(cors({
   origin: (origin, callback) => {
     // Native/mobile clients and server-to-server requests may not send Origin.
@@ -34,8 +39,16 @@ app.use(cors({
   },
   credentials: false,
 }));
+app.use(rateLimit({
+  windowMs: 60_000,
+  limit: 180,
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  store: new PostgresRateLimitStore(pool, env.JWT_SECRET, 'api-global'),
+}));
+// Apply the payload-size cap after IP throttling to avoid parsing large bodies
+// for clients that have already exceeded the API request budget.
 app.use(express.json({ limit: '1mb' }));
-app.use(rateLimit({ windowMs: 60_000, limit: 180, standardHeaders: 'draft-8', legacyHeaders: false }));
 
 // A friendly root response avoids confusing a healthy API with a missing homepage.
 // Database readiness is checked separately by /api/v1/health.

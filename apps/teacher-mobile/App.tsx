@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ActivityIndicator, Alert, Animated, Easing, Image, KeyboardAvoidingView, Modal,
+  ActivityIndicator, Alert, Animated, Easing, Image, ImageBackground, KeyboardAvoidingView,
   Platform, Pressable, RefreshControl, SafeAreaView, ScrollView, StatusBar,
   StyleProp, StyleSheet, Text, TextInput, View, ViewStyle,
 } from 'react-native';
@@ -55,10 +55,7 @@ function initials(name?: string) {
 
 function Brand({ small = false, light = false }: { small?: boolean; light?: boolean }) {
   return <View style={styles.brandRow}>
-    <Image source={require('./assets/green-leaf-school-logo.png')} style={[styles.brandLogo, small && styles.brandLogoSmall]} resizeMode="contain" />
     <View>
-      <Text style={[styles.brandName, small && styles.brandNameSmall, light && styles.brandNameLight]}>GREEN LEAF SCHOOL</Text>
-      <Text style={[styles.brandSub, light && styles.brandSubLight]}>TEACHER WORKSPACE</Text>
     </View>
   </View>;
 }
@@ -73,11 +70,27 @@ function AppButton({ label, onPress, disabled = false, secondary = false, loadin
 }
 
 function Field({ label, value, onChangeText, placeholder, keyboardType = 'default', secureTextEntry = false, autoCapitalize = 'sentences' }: FieldProps) {
+  const [passwordVisible, setPasswordVisible] = useState(false);
   return <View style={styles.field}>
     <Text style={styles.fieldLabel}>{label}</Text>
-    <TextInput value={value} onChangeText={onChangeText} placeholder={placeholder} placeholderTextColor="#A5ADA7"
-      keyboardType={keyboardType} secureTextEntry={secureTextEntry} autoCapitalize={autoCapitalize}
-      autoCorrect={false} style={styles.input} />
+    <View style={styles.inputContainer}>
+      <TextInput value={value} onChangeText={onChangeText} placeholder={placeholder} placeholderTextColor="#A5ADA7"
+        keyboardType={keyboardType} secureTextEntry={secureTextEntry && !passwordVisible} autoCapitalize={autoCapitalize}
+        autoCorrect={false} style={[styles.input, secureTextEntry && styles.passwordInput]} />
+      {secureTextEntry && <Pressable
+        onPress={() => setPasswordVisible((visible) => !visible)}
+        style={styles.passwordToggle}
+        accessibilityRole="button"
+        accessibilityLabel={passwordVisible ? 'Hide password' : 'Show password'}
+        accessibilityState={{ selected: passwordVisible }}
+        hitSlop={8}
+      >
+        <View style={styles.passwordEye}>
+          <View style={styles.passwordPupil} />
+          {!passwordVisible && <View style={styles.passwordEyeSlash} />}
+        </View>
+      </Pressable>}
+    </View>
   </View>;
 }
 
@@ -203,7 +216,6 @@ export default function App() {
   const [signedIn, setSignedIn] = useState(false);
   const [user, setUser] = useState<User | null>(null);
   const [tab, setTab] = useState<Tab>('home');
-  const [drawerOpen, setDrawerOpen] = useState(false);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [signingIn, setSigningIn] = useState(false);
@@ -283,7 +295,7 @@ export default function App() {
 
   async function signOut() {
     await clearToken(); setSignedIn(false); setUser(null); setClasses([]); setSelectedClass(null);
-    setStudents([]); setSubjects([]); setReportCards([]); setReportDrafts({}); setTab('home'); setPassword(''); setDrawerOpen(false);
+    setStudents([]); setSubjects([]); setReportCards([]); setReportDrafts({}); setTab('home'); setPassword('');
   }
 
   async function openClass(item: TeacherClass) {
@@ -441,7 +453,7 @@ export default function App() {
   }
 
   function goToTab(nextTab: Tab) {
-    setTab(nextTab); setDrawerOpen(false);
+    setTab(nextTab);
     if (nextTab === 'marks' && selectedClass && entryMode === 'report') void loadReportCards();
   }
 
@@ -451,16 +463,21 @@ export default function App() {
 
   if (!signedIn) return <SafeAreaView style={[styles.loginScreen, androidStatusBarInsetStyle]}>
     <StatusBar barStyle="dark-content" />
+    <ImageBackground
+      source={require('./assets/freepik1.png')}
+      resizeMode="cover"
+      style={StyleSheet.absoluteFill}
+      imageStyle={styles.loginBackgroundImage}
+      pointerEvents="none"
+    />
     <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : 'height'} style={{ flex: 1 }}>
-      <ScrollView contentContainerStyle={styles.loginScroll} keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
+      <View style={styles.loginContent}>
         <View style={styles.loginHero}>
-          <View style={styles.loginOrbOne} /><View style={styles.loginOrbTwo} /><View style={styles.loginOrbThree} />
           <Brand />
           <View style={styles.loginWelcome}>
             <View style={styles.loginLogoStage}><Image source={require('./assets/green-leaf-school-logo.png')} style={styles.loginLogo} resizeMode="contain" /></View>
             <Text style={styles.loginEyebrow}>TEACHER PORTAL</Text>
-            <Text style={styles.loginTitle}>Your classroom,{ '\n' }your impact.</Text>
-            <Text style={styles.loginSubtitle}>A thoughtful space to support every learner, record progress and prepare term reports.</Text>
+            <Text style={styles.loginTitle}>Your classroom,{ '\n' }Your impact.</Text>
           </View>
         </View>
         <Entrance style={styles.loginCard}>
@@ -473,12 +490,12 @@ export default function App() {
           <Text style={styles.loginHint}>Your teacher account is provided by the school administrator.</Text>
         </Entrance>
         <Text style={styles.loginFooter}>GREEN LEAF SCHOOL  ·  ATIMATIM — EDWENASE</Text>
-      </ScrollView>
+      </View>
     </KeyboardAvoidingView>
   </SafeAreaView>;
 
   const heading = tab === 'home' ? 'Today at school' : tab === 'classes' ? 'My classes' : tab === 'marks' ? 'Marks and reports' : 'My profile';
-  const intro = tab === 'home' ? 'A little progress every day makes a difference.' : tab === 'classes' ? 'The learning groups currently assigned to you.' : tab === 'marks' ? 'Record learner progress and prepare term reports.' : 'Your school account and sign-in details.';
+  const intro = tab === 'home' ? '' : tab === 'classes' ? 'The learning groups currently assigned to you.' : tab === 'marks' ? 'Record learner progress and prepare term reports.' : 'Your school account and sign-in details.';
   const firstName = user?.fullName?.trim().split(/\s+/)[0] || 'Teacher';
   const modeButton = (mode: EntryMode, label: string) => <Pressable key={mode} onPress={() => chooseEntryMode(mode)} style={[styles.modeButton, entryMode === mode && styles.modeButtonActive]}>
     <Text style={[styles.modeButtonText, entryMode === mode && styles.modeButtonTextActive]}>{label}</Text>
@@ -487,11 +504,8 @@ export default function App() {
   return <SafeAreaView style={[styles.appScreen, androidStatusBarInsetStyle]}>
     <StatusBar barStyle="dark-content" />
     <View style={styles.topHeader}>
-      <Pressable onPress={() => setDrawerOpen(true)} style={({ pressed }) => [styles.menuButton, pressed && styles.cardPressed]} accessibilityRole="button" accessibilityLabel="Open navigation menu">
-        <View style={styles.menuLines}><View style={styles.menuLine} /><View style={[styles.menuLine, styles.menuLineShort]} /><View style={styles.menuLine} /></View>
-      </Pressable>
-      <Brand small />
       <BrandAvatar name={user?.fullName} onPress={() => goToTab('profile')} />
+      <Text style={styles.headerGreeting}>Hello {firstName}</Text>
     </View>
 
     <ScrollView
@@ -503,9 +517,8 @@ export default function App() {
     >
       <Animated.View style={{ opacity: pageOpacity, transform: [{ translateY: pageOffset }] }}>
         <View style={styles.screenHeading}>
-          <Text style={styles.screenEyebrow}>GREEN LEAF  ·  TEACHER SPACE</Text>
-          <Text style={styles.screenTitle}>{tab === 'home' ? `Hello, ${firstName}.` : heading}</Text>
-          <Text style={styles.screenIntro}>{intro}</Text>
+          <Text style={styles.screenTitle}>{heading}</Text>
+          {intro !== '' && <Text style={styles.screenIntro}>{intro}</Text>}
         </View>
 
         {tab === 'home' && <>
@@ -652,20 +665,6 @@ export default function App() {
       })}</View>
     </View>
 
-    <Modal visible={drawerOpen} transparent animationType="fade" onRequestClose={() => setDrawerOpen(false)} statusBarTranslucent={Platform.OS === 'android'}>
-      <View style={styles.drawerRoot}>
-        <Pressable style={styles.drawerBackdrop} onPress={() => setDrawerOpen(false)} />
-        <View style={styles.drawerPanel}>
-          <View style={styles.drawerBrand}><Brand /></View>
-          <Text style={styles.drawerSection}>YOUR WORKSPACE</Text>
-          {tabs.map((item) => <Pressable key={item.key} onPress={() => goToTab(item.key)} style={[styles.drawerItem, tab === item.key && styles.drawerItemActive]}>
-            <Text style={[styles.drawerGlyph, tab === item.key && styles.drawerGlyphActive]}>{item.glyph}</Text>
-            <Text style={[styles.drawerLabel, tab === item.key && styles.drawerLabelActive]}>{item.label}</Text>
-          </Pressable>)}
-          <View style={styles.drawerFooter}><Text style={styles.drawerTeacherName}>{user?.fullName}</Text><Text style={styles.drawerSchool}>Green Leaf School</Text><Pressable onPress={() => void signOut()} style={styles.drawerSignOut}><Text style={styles.drawerSignOutText}>Sign out</Text></Pressable></View>
-        </View>
-      </View>
-    </Modal>
   </SafeAreaView>;
 }
 
@@ -680,11 +679,9 @@ const styles = StyleSheet.create({
   splashDecorTwo: { position: 'absolute', width: 220, height: 220, borderRadius: 110, backgroundColor: '#F9E8EF', bottom: -115, right: -75 },
   splashDecorThree: { position: 'absolute', width: 145, height: 145, borderRadius: 75, borderWidth: 22, borderColor: '#F2EDDA', top: '22%', right: -95 },
 
-  loginScreen: { flex: 1, backgroundColor: C.canvas }, loginScroll: { flexGrow: 1, paddingHorizontal: 21, paddingTop: 10, paddingBottom: 24 },
-  loginHero: { minHeight: 440, justifyContent: 'space-between', overflow: 'hidden', paddingTop: 14, paddingHorizontal: 5 },
-  loginOrbOne: { position: 'absolute', width: 280, height: 280, borderRadius: 160, backgroundColor: C.mint, top: 95, right: -115 },
-  loginOrbTwo: { position: 'absolute', width: 220, height: 220, borderRadius: 130, backgroundColor: C.pink, top: 150, left: -135 },
-  loginOrbThree: { position: 'absolute', width: 190, height: 190, borderRadius: 100, borderWidth: 22, borderColor: '#F0EAD4', top: 245, right: -80 },
+  loginScreen: { flex: 1, backgroundColor: C.canvas }, loginBackgroundImage: { opacity: 0.38 },
+  loginContent: { flex: 1, paddingTop: 10, paddingBottom: 24 },
+  loginHero: { minHeight: 440, justifyContent: 'space-between', paddingTop: 14, paddingHorizontal: 21 },
   brandRow: { flexDirection: 'row', alignItems: 'center', gap: 9 }, brandLogo: { width: 42, height: 42, borderRadius: 21, backgroundColor: '#FFFFFF' }, brandLogoSmall: { width: 34, height: 34, borderRadius: 17 },
   brandName: { fontSize: 12, fontWeight: '900', letterSpacing: 0.7, color: C.ink }, brandNameSmall: { fontSize: 10 }, brandNameLight: { color: '#FFFFFF' },
   brandSub: { fontSize: 7, letterSpacing: 1.45, color: C.leaf, fontWeight: '800', marginTop: 3 }, brandSubLight: { color: '#D8E8DC' },
@@ -693,18 +690,21 @@ const styles = StyleSheet.create({
   loginLogo: { width: 134, height: 134 }, loginEyebrow: { color: C.leaf, fontSize: 9, fontWeight: '900', letterSpacing: 2.1, marginBottom: 9 },
   loginTitle: { fontSize: 35, lineHeight: 39, color: C.ink, fontWeight: '800', letterSpacing: -1.2 },
   loginSubtitle: { color: C.muted, fontSize: 12, lineHeight: 19, marginTop: 10, maxWidth: 330 },
-  loginCard: { backgroundColor: C.paper, borderRadius: 27, borderWidth: 1, borderColor: '#ECEDE9', padding: 21, gap: 12, shadowColor: '#37453D', shadowOffset: { width: 0, height: 9 }, shadowOpacity: 0.06, shadowRadius: 19, elevation: 3 },
+  loginCard: { marginHorizontal: 21, backgroundColor: C.paper, borderRadius: 27, borderWidth: 1, borderColor: '#ECEDE9', padding: 21, gap: 12, shadowColor: '#37453D', shadowOffset: { width: 0, height: 9 }, shadowOpacity: 0.06, shadowRadius: 19, elevation: 3 },
   cardEyebrow: { fontSize: 9, fontWeight: '900', letterSpacing: 1.8, color: C.leaf }, loginCardTitle: { fontSize: 22, fontWeight: '800', color: C.ink, marginTop: -5, marginBottom: 2 },
   field: { gap: 7, marginBottom: 3 }, fieldLabel: { fontSize: 10, color: '#43554A', fontWeight: '800' },
-  input: { height: 52, borderWidth: 1, borderColor: C.line, borderRadius: 15, paddingHorizontal: 15, color: C.ink, fontSize: 13, backgroundColor: '#FCFCFB' },
+  inputContainer: { position: 'relative', width: '100%' }, input: { height: 52, width: '100%', borderWidth: 1, borderColor: C.line, borderRadius: 15, paddingHorizontal: 15, color: C.ink, fontSize: 13, backgroundColor: '#FCFCFB' },
+  passwordInput: { paddingRight: 52 }, passwordToggle: { position: 'absolute', right: 0, top: 0, width: 48, height: 52, alignItems: 'center', justifyContent: 'center' },
+  passwordEye: { width: 18, height: 12, borderWidth: 1.5, borderColor: C.muted, borderRadius: 8, alignItems: 'center', justifyContent: 'center' },
+  passwordPupil: { width: 5, height: 5, borderRadius: 3, backgroundColor: C.muted },
+  passwordEyeSlash: { position: 'absolute', width: 21, height: 1.5, backgroundColor: C.muted, transform: [{ rotate: '-35deg' }] },
   button: { minHeight: 53, borderRadius: 17, backgroundColor: C.deep, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 18, marginTop: 7 },
   buttonText: { color: C.white, fontSize: 13, fontWeight: '800' }, buttonSecondary: { backgroundColor: C.paper, borderWidth: 1, borderColor: '#DDE4DD' }, buttonSecondaryText: { color: C.forest },
   buttonDisabled: { opacity: 0.55 }, buttonPressed: { transform: [{ scale: 0.985 }], opacity: 0.92 }, loginHint: { fontSize: 9, color: '#869087', textAlign: 'center', lineHeight: 15, marginTop: 1 },
-  loginFooter: { fontSize: 8, color: '#8B958D', letterSpacing: 1.2, textAlign: 'center', marginTop: 18 },
+  loginFooter: { marginHorizontal: 21, fontSize: 8, color: '#8B958D', letterSpacing: 1.2, textAlign: 'center', marginTop: 18 },
 
-  appScreen: { flex: 1, backgroundColor: C.paper }, topHeader: { minHeight: 70, paddingHorizontal: 17, paddingVertical: 9, backgroundColor: C.paper, borderBottomWidth: 1, borderBottomColor: C.line, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10 },
-  menuButton: { width: 44, height: 44, borderRadius: 23, borderWidth: 1, borderColor: C.line, alignItems: 'center', justifyContent: 'center', backgroundColor: C.paper },
-  menuLines: { width: 18, gap: 4 }, menuLine: { height: 1.8, borderRadius: 2, width: 18, backgroundColor: C.ink }, menuLineShort: { width: 12 },
+  appScreen: { flex: 1, backgroundColor: C.paper }, topHeader: { minHeight: 70, paddingHorizontal: 17, paddingVertical: 9, backgroundColor: C.paper, borderBottomWidth: 1, borderBottomColor: C.line, flexDirection: 'row', alignItems: 'center', gap: 10 },
+  headerGreeting: { position: 'absolute', left: 0, right: 0, textAlign: 'center', fontSize: 22, fontWeight: '900', color: C.ink, letterSpacing: -0.4 },
   headerAvatar: { width: 42, height: 42, borderRadius: 22, backgroundColor: C.mint, alignItems: 'center', justifyContent: 'center', borderWidth: 2, borderColor: '#FFFFFF' },
   headerAvatarText: { fontSize: 11, fontWeight: '900', color: C.forest }, mainScroll: { flex: 1, backgroundColor: C.canvas }, screenContent: { paddingHorizontal: 19, paddingTop: 19, paddingBottom: 25 },
   screenHeading: { marginBottom: 19 }, screenEyebrow: { fontSize: 8, letterSpacing: 1.7, fontWeight: '900', color: C.leaf, marginBottom: 7 },
@@ -780,14 +780,4 @@ const styles = StyleSheet.create({
   tabBar: { minHeight: 65, borderRadius: 28, backgroundColor: C.paper, borderWidth: 1, borderColor: '#ECEEE9', flexDirection: 'row', alignItems: 'center', justifyContent: 'space-around', paddingHorizontal: 7, paddingVertical: 6, shadowColor: '#4C5B50', shadowOffset: { width: 0, height: 5 }, shadowOpacity: 0.08, shadowRadius: 12, elevation: 4 },
   tabItem: { flex: 1, height: 50, borderRadius: 25, alignItems: 'center', justifyContent: 'center', gap: 1 }, tabItemActive: { flex: 1.35, backgroundColor: '#171A18', flexDirection: 'row', gap: 7, paddingHorizontal: 12 },
   tabGlyph: { fontSize: 20, color: '#7B857D', lineHeight: 24 }, tabGlyphActive: { color: C.white }, tabLabelActive: { fontSize: 10, fontWeight: '800', color: C.white },
-
-  drawerRoot: { flex: 1, flexDirection: 'row' }, drawerBackdrop: { position: 'absolute', top: 0, right: 0, bottom: 0, left: 0, backgroundColor: 'rgba(12,24,17,0.34)' },
-  drawerPanel: { width: '78%', maxWidth: 310, height: '100%', backgroundColor: C.paper, paddingTop: Platform.OS === 'android' ? (StatusBar.currentHeight || 0) + 18 : 38, paddingHorizontal: 18, paddingBottom: 28 },
-  drawerBrand: { paddingBottom: 27, borderBottomWidth: 1, borderBottomColor: C.line }, drawerSection: { color: C.leaf, fontSize: 8, fontWeight: '900', letterSpacing: 1.5, marginTop: 25, marginBottom: 10 },
-  drawerItem: { flexDirection: 'row', alignItems: 'center', gap: 13, paddingHorizontal: 13, paddingVertical: 13, borderRadius: 16, marginBottom: 5 },
-  drawerItemActive: { backgroundColor: '#E9F2E9' }, drawerGlyph: { color: '#718078', fontSize: 18, width: 25, textAlign: 'center' },
-  drawerGlyphActive: { color: C.leaf }, drawerLabel: { color: '#68736B', fontSize: 12, fontWeight: '700' }, drawerLabelActive: { color: C.forest, fontWeight: '900' },
-  drawerFooter: { marginTop: 'auto', borderTopWidth: 1, borderTopColor: C.line, paddingTop: 18 }, drawerTeacherName: { color: C.ink, fontWeight: '900', fontSize: 12 },
-  drawerSchool: { color: C.muted, fontSize: 9, marginTop: 4 }, drawerSignOut: { marginTop: 20, backgroundColor: '#F8EBE8', borderRadius: 15, padding: 13, alignItems: 'center' },
-  drawerSignOutText: { color: C.red, fontSize: 11, fontWeight: '900' },
 });
